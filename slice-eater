@@ -1,0 +1,1384 @@
+#!/usr/bin/env python3
+"""
+slice-eater-mt — run machine-talk slice contracts.
+
+Reads a slice plan, passes each slice's compiled prompt to a CLI coding app,
+then verifies the work itself instead of trusting a token in the reply.
+
+Usage:
+  slice-eater-mt                        ask for plan, then app
+  slice-eater-mt plan.yaml              ask for app
+  slice-eater-mt plan.yaml droid        run
+  slice-eater-mt plan.yaml droid -n     list what would run
+"""
+
+import argparse
+import atexit
+import curses
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+VERSION = "3.2.1"
+
+TOOLS = {
+    "droid":   ["droid", "exec", "-o", "stream-json", "--auto", "high"],
+    "kimchi":  ["kimchi", "--no-session", "--mode", "json", "--print"],
+    "hermes":  ["hermes", "chat", "-Q", "--format", "text", "--yolo"],
+    "goose":   ["goose", "run", "--no-session"],
+    "claude":  ["claude", "--output-format", "stream-json", "--dangerously-skip-permissions"],
+}
+
+DEFAULT_MODEL = "Qwen/Qwen3.6-35B-A3B-FP8"
+DROID_DEFAULT_ID = "custom:[FREE]Qwen3 6 35B A3B Fp8-[Hetzner]-"
+DEFAULT_PROVIDERS = {
+    "kimchi": "hetzner-inference",
+    "hermes": "hetzner",
+    "goose": "custom_hetzner",
+}
+DEFAULT_LABEL = "Hetzner Qwen3.6 35B A3B FP8"
+
+SETTINGS_PATH = Path.home() / ".factory" / "settings.json"
+HERMES_CONFIG = Path.home() / ".hermes" / "config.yaml"
+GOOSE_CONFIG  = Path.home() / ".config" / "goose" / "config.yaml"
+KIMCHI_MODELS = Path.home() / ".config" / "kimchi" / "harness" / "models.json"
+
+RUN_ROOT = Path.home() / "slice-runs"
+STATE_ROOT = Path.home() / ".slice-eater" / "state"
+DEFAULT_TIMEOUT = 1800
+DEFAULT_INACTIVE = 240
+
+NOISE_DIRS = {
+    ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "node_modules", ".venv", "venv", ".idea", ".vscode", ".tox",
+}
+NOISE_SUFFIX = (".pyc", ".pyo", ".log", ".tmp", ".swp")
+INFRA_MARKERS = (
+    "KIMCHI_INFRA_ERROR",
+    "provider infrastructure failure",
+    '"isInfrastructure":true',
+    "infrastructure failure",
+)
+
+STATUS_LABEL = {
+    "verified": "VERIFIED",
+    "mismatch": "MISMATCH",
+    "failed": "FAILED",
+    "schema": "NO ENVELOPE",
+    "stalled": "STALLED",
+    "infra": "INFRA",
+    "pending": "PENDING",
+    "skipped": "SKIPPED",
+    "ran": "RAN",
+}
+
+BANNER = r"""
+   ▄▄▄▄▀ █▄▄▄▄ ▄███▄      ▄   ▄█    ▄   ████▄ 
+▀▀▀ █    █  ▄▀ █▀   ▀      █  ██     █  █   █ 
+    █    █▀▀▌  ██▄▄   █     █ ██ ██   █ ▀████ 
+   █     █  █  █▄   ▄▀ █    █ ▐█ █ █  █       
+  ▀        █   ▀███▀    █  █   ▐ █  █ █       
+          ▀              █▐      █   ██       
+                         ▐                    
+                 ▜ ▘          ▗     
+              ▛▘▐ ▌▛▘█▌▄▖█▌▀▌▜▘█▌▛▘
+              ▄▌▐▖▌▙▖▙▖  ▙▖█▌▐▖▙▖▌ 
+"""
+
+GRADIENT = [
+    "\033[38;5;129m", "\033[38;5;135m", "\033[38;5;141m",
+    "\033[38;5;147m", "\033[38;5;51m",  "\033[38;5;45m",
+    "\033[38;5;39m",  "\033[38;5;46m",  "\033[38;5;82m",
+    "\033[38;5;118m",
+]
+RESET = "\033[0m"
+
+
+class Banner:
+    """Draws the banner once and locks it above a scroll region."""
+
+    def __init__(self):
+        self.lines = BANNER.strip("\n").split("\n")
+        self.height = len(self.lines)
+        self.active = False
+
+    def draw(self):
+        for i, line in enumerate(self.lines):
+            print(f"{GRADIENT[i % len(GRADIENT)]}{line}{RESET}")
+        print()
+
+    def start(self):
+        self.draw()
+        if not sys.stdout.isatty():
+            return
+        rows = shutil.get_terminal_size().lines
+        if rows < self.height + 12:
+            return
+        sys.stdout.write("\033[2J\033[H")
+        self.draw()
+        sys.stdout.write(f"\033[{self.height + 2};{rows}r")
+        sys.stdout.write(f"\033[{self.height + 2};1H")
+        sys.stdout.flush()
+        self.active = True
+
+    def stop(self):
+        if not self.active:
+            return
+        sys.stdout.write("\033[r")
+        sys.stdout.write(f"\033[{shutil.get_terminal_size().lines};1H")
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        self.active = False
+
+
+# ---------------------------------------------------------------- small utils
+
+def now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def sha16(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def file_hash(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_slices(path: Path) -> list[dict]:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".json":
+        data = json.loads(text)
+    else:
+        if yaml is None:
+            raise RuntimeError("PyYAML required for .yaml input")
+        data = yaml.safe_load(text)
+    if isinstance(data, dict):
+        for key in ("tracer_bullets", "slices"):
+            if key in data:
+                data = data[key]
+                break
+    if not isinstance(data, list):
+        raise ValueError("expected a list, or a dict with tracer_bullets/slices")
+    return [s if isinstance(s, dict) else {"objective": str(s)} for s in data]
+
+
+def sid_of(s: dict, index: int) -> str:
+    return str(s.get("slice_id") or s.get("id") or f"slice-{index:03d}")
+
+
+# ------------------------------------------------------------------- prompt
+
+def compile_prompt(s: dict) -> str:
+    """Fallback for slices without a compiled prompt."""
+    sid = s.get("slice_id", "?")
+    acc = s.get("acceptance") or s.get("acceptance_criteria") or []
+    lines = []
+    for i, a in enumerate(acc, 1):
+        if isinstance(a, dict):
+            body = " ".join(f"{k}={v}" for k, v in a.items() if k != "id")
+            lines.append(f"  {a.get('id', f'AC-{i:03d}')} {body}")
+        else:
+            lines.append(f"  AC-{i:03d} {a}")
+    writes = s.get("writes") or []
+    reads = s.get("reads") or []
+    forbids = s.get("forbids") or s.get("hard_gates") or []
+    return "\n".join([
+        f"[ROLE::slice_executor][MODE::one_slice][SLICE::{sid}]",
+        f"[OBJECTIVE::{s.get('objective','')}]",
+        f"[READS::{', '.join(map(str, reads))}]",
+        f"[WRITES::{', '.join(map(str, writes))}]",
+        f"[FORBIDS::{', '.join(map(str, forbids))}]",
+        "[ACCEPTANCE]",
+        *lines,
+        "[GATES]write_outside_writes->empty | prose->empty | unrun_pass->empty",
+        '[OUTPUT]{"slice_result":{"slice_id":"%s","status":"DONE|BLOCKED|FAILED",'
+        '"acceptance":[{"id":"","result":"","evidence":""}],'
+        '"artifacts":[{"path":"","sha256":""}],"notes":""}}' % sid,
+    ])
+
+
+def prompt_for(s: dict) -> str:
+    p = s.get("prompt")
+    if isinstance(p, str) and p.strip():
+        return p
+    return compile_prompt(s)
+
+
+# --------------------------------------------------------------- tool adapters
+
+CLAUDE_DEFAULT_MODEL = "claude-sonnet-4-20250514"
+CLAUDE_DEFAULT_LABEL = "Anthropic Claude (Sonnet)"
+
+def default_model(tool: str) -> tuple[str, str | None]:
+    if tool == "droid":
+        return DROID_DEFAULT_ID, None
+    if tool == "claude":
+        return CLAUDE_DEFAULT_MODEL, None
+    return DEFAULT_MODEL, DEFAULT_PROVIDERS.get(tool)
+
+
+def env_for(tool: str, model: str | None, provider: str | None) -> dict:
+    env = {}
+    if tool == "goose":
+        env["GOOSE_MODE"] = "auto"
+        if provider:
+            env["GOOSE_PROVIDER"] = provider
+        if model:
+            env["GOOSE_MODEL"] = model
+        keys = Path.home() / ".config" / "modelhub" / "goose.env"
+        if keys.exists():
+            for line in keys.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    return env
+
+
+def build_cmd(tool: str, prompt: str, model: str | None, provider: str | None,
+              kimchi_mode: str = "yolo") -> list[str]:
+    if tool == "droid":
+        cmd = list(TOOLS["droid"])
+        if model:
+            cmd += ["--model", model]
+        cmd.append(prompt)
+    elif tool == "kimchi":
+        cmd = list(TOOLS["kimchi"])
+        if kimchi_mode and kimchi_mode != "default":
+            cmd.append(f"--{kimchi_mode}")
+        if provider:
+            cmd += ["--provider", provider]
+        if model:
+            cmd += ["--model", model]
+        cmd.append(prompt)
+    elif tool == "hermes":
+        cmd = list(TOOLS["hermes"])
+        if model:
+            cmd += ["-m", model]
+        if provider:
+            cmd += ["--provider", provider]
+        cmd += ["-q", prompt]
+    elif tool == "goose":
+        cmd = list(TOOLS["goose"])
+        cmd += ["-t", prompt]
+    elif tool == "claude":
+        cmd = list(TOOLS["claude"])
+        if model:
+            cmd += ["--model", model]
+        cmd.append(prompt)
+    else:
+        raise SystemExit(f"unknown tool: {tool}")
+    return cmd
+
+
+# ------------------------------------------------------------------ execution
+
+CURRENT = {"proc": None}
+
+
+def _kill(proc, flags, reason):
+    flags[reason] = True
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _watch(proc, flags, inactive):
+    while proc.poll() is None:
+        if flags.get("settled"):
+            return
+        if time.monotonic() - flags["last"] > inactive:
+            _kill(proc, flags, "stalled")
+            return
+        if time.monotonic() - flags["start"] > flags["timeout"]:
+            _kill(proc, flags, "timeout")
+            return
+        time.sleep(2)
+
+
+def run_slice(tool: str, prompt: str, cwd: Path, model: str | None,
+              provider: str | None, raw_path: Path | None,
+              timeout: int, inactive: int, kimchi_mode: str,
+              stream: bool = True) -> tuple[int, list[str], str]:
+    cmd = build_cmd(tool, prompt, model, provider, kimchi_mode)
+    env = os.environ.copy()
+    env.update(env_for(tool, model, provider))
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, text=True, bufsize=1, env=env,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        return 127, [], f"{tool} not found on PATH"
+
+    CURRENT["proc"] = proc
+    flags = {"start": time.monotonic(), "last": time.monotonic(),
+             "timeout": timeout, "stalled": False, "settled": False}
+    threading.Thread(target=_watch, args=(proc, flags, inactive), daemon=True).start()
+
+    lines: list[str] = []
+    raw = None
+    if raw_path is not None:
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        raw = raw_path.open("w", encoding="utf-8")
+
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            text = line.rstrip("\n")
+            lines.append(text)
+            flags["last"] = time.monotonic()
+            if raw is not None:
+                raw.write(text + "\n")
+                raw.flush()
+            if stream:
+                print_stream_line(text)
+            # droid / kimchi: explicit settle tokens
+            if re.search(r'"type"\s*:\s*"(agent_settled|completion)"', text):
+                flags["settled"] = True
+                break
+            # claude stream-json: stop_reason in assistant message
+            if re.search(r'"stop_reason"\s*:\s*"(end_turn|end_use)"', text):
+                flags["settled"] = True
+                break
+            # claude stream-json: final cost/timing line (no "type" field)
+            if not re.search(r'"type"', text) and re.search(r'"total_cost_usd"\s*:', text):
+                flags["settled"] = True
+                break
+        if flags["settled"]:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                pass
+        proc.wait()
+    except Exception as exc:
+        CURRENT["proc"] = None
+        if raw:
+            raw.close()
+        return 1, lines, str(exc)
+
+    CURRENT["proc"] = None
+    if raw:
+        raw.close()
+    if flags["settled"]:
+        return 0, lines, ""
+    if flags["stalled"]:
+        return 125, lines, f"no output for {inactive}s"
+    if flags["timeout"]:
+        return 124, lines, f"timeout after {timeout}s"
+    return proc.returncode or 0, lines, ""
+
+
+def _balanced(text: str, start: int) -> str | None:
+    depth, instr, esc = 0, False, False
+    for j in range(start, len(text)):
+        c = text[j]
+        if instr:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                instr = False
+        else:
+            if c == '"':
+                instr = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:j + 1]
+    return None
+
+
+def _strings(obj) -> list[str]:
+    out = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            if isinstance(v, (str, dict, list)):
+                out.extend(_strings(v))
+    elif isinstance(obj, list):
+        for v in obj:
+            out.extend(_strings(v))
+    return out
+
+
+def plain_text(lines: list[str]) -> str:
+    """Unwrap JSON-lines streams into the assistant's actual text."""
+    parts = []
+    for line in lines:
+        s = line.strip()
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+            except Exception:
+                obj = None
+            if isinstance(obj, dict):
+                parts.extend(_strings(obj))
+                continue
+        parts.append(line)
+    return "\n".join(parts)
+
+
+def _message_text(obj) -> str:
+    msg = obj.get("message") or {}
+    out = []
+    content = msg.get("content")
+    if isinstance(content, list):
+        for c in content:
+            if isinstance(c, dict) and c.get("type") == "text":
+                out.append(c.get("text", ""))
+    elif isinstance(content, str):
+        out.append(content)
+    for k in ("finalText", "text"):
+        if isinstance(msg.get(k), str):
+            out.append(msg[k])
+    return "\n".join(x for x in out if x)
+
+
+_PRINTED = {"text": ""}
+_DATA_MARKERS = ("system-reminder", "Original URL:", "USER:", "ASSISTANT:",
+                 "```json", "</", "<")
+
+
+def _is_data(txt: str) -> bool:
+    return any(m in txt for m in _DATA_MARKERS)
+
+
+def print_stream_line(line: str) -> None:
+    s = line.strip()
+    if not s:
+        return
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except Exception:
+            return
+        typ = obj.get("type", "")
+        if typ in ("message_end", "turn_end", "message"):
+            txt = " ".join(_message_text(obj).split())
+            if not txt:
+                return
+            if '"slice_result"' in txt:
+                print("   [result]")
+                return
+            if txt == _PRINTED["text"]:
+                return
+            _PRINTED["text"] = txt
+            if _is_data(txt) or txt.startswith("{"):
+                return
+            print("   " + txt[:110] + ("..." if len(txt) > 110 else ""))
+        # claude stream-json: "assistant" type messages carry tool_use / text
+        elif typ == "assistant":
+            msg = obj.get("message") or {}
+            if isinstance(msg, dict):
+                for c in (msg.get("content") or []):
+                    if isinstance(c, dict):
+                        if c.get("type") == "tool_use":
+                            print(f"   [tool] {c.get('name', '?')}")
+                        elif c.get("type") == "text":
+                            txt = c.get("text", "").strip()
+                            if txt and txt != _PRINTED["text"]:
+                                _PRINTED["text"] = txt
+                                if not _is_data(txt):
+                                    print("   " + txt[:110] + ("..." if len(txt) > 110 else ""))
+                        elif c.get("type") == "thinking":
+                            # skip thinking blocks
+                            pass
+        elif typ in ("tool_call", "tool_execution_start", "toolcall_start"):
+            print("   [tool]")
+        elif typ in ("agent_settled", "completion"):
+            print("   [done]")
+        elif typ == "tool_result":
+            print("   [tool result]")
+        elif typ.startswith("error") or obj.get("error"):
+            print("   [error] " + str(obj.get("error"))[:160])
+        return
+    if _is_data(s):
+        return
+    print("   " + s[:110] + ("..." if len(s) > 110 else ""))
+
+
+def extract_envelope(text: str) -> dict | None:
+    marker = '"slice_result"'
+    i = text.rfind(marker)
+    start = text.rfind("{", 0, i) if i >= 0 else -1
+    while start != -1:
+        blob = _balanced(text, start)
+        if blob:
+            try:
+                data = json.loads(blob)
+            except Exception:
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("slice_result"), dict):
+                return data["slice_result"]
+        start = text.rfind("{", 0, start)
+    return None
+
+
+# ------------------------------------------------------------------- snapshot
+
+def snapshot(root: Path) -> dict[str, tuple[int, int]]:
+    out: dict[str, tuple[int, int]] = {}
+    if not root.is_dir():
+        return out
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        if set(p.parts) & NOISE_DIRS or p.name.endswith(NOISE_SUFFIX):
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        out[str(p.relative_to(root))] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def allowed_patterns(s: dict, root: Path) -> list[str]:
+    pats = []
+    for w in s.get("writes") or []:
+        w = str(w)
+        if w.startswith("neo4j:") or ":" in w and "/" not in w:
+            continue
+        p = Path(w)
+        try:
+            p = p.resolve()
+        except Exception:
+            pass
+        if p.is_relative_to(root):
+            pats.append(str(p.relative_to(root)))
+        else:
+            pats.append(str(p))
+    return pats
+
+
+def scope_violations(s: dict, before, after, root: Path) -> list[str]:
+    pats = allowed_patterns(s, root)
+    if not pats:
+        return []
+    changed = [p for p, v in after.items() if before.get(p) != v]
+    return [p for p in changed if not any(fnmatch.fnmatch(p, pat) for pat in pats)]
+
+
+# -------------------------------------------------------------------- checks
+
+def _json(path: Path):
+    with path.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+def run_check(chk: dict, ctx: dict) -> tuple[bool, str]:
+    kind = chk.get("check") or chk.get("type")
+    root: Path = ctx["root"]
+    stdout: str = ctx["stdout"]
+    try:
+        if kind == "file_exists":
+            p = Path(str(chk["path"]))
+            return p.is_file(), str(p)
+        if kind == "file_absent":
+            p = Path(str(chk["path"]))
+            return not p.exists(), str(p)
+        if kind == "json_valid":
+            p = Path(str(chk["path"]))
+            _json(p)
+            return True, str(p)
+        if kind == "json_array":
+            p = Path(str(chk["path"]))
+            return isinstance(_json(p), list), str(p)
+        if kind == "keys_present":
+            p, keys = Path(str(chk["path"])), chk.get("keys") or []
+            data = _json(p)
+            items = data if isinstance(data, list) else [data]
+            missing = [k for it in items for k in keys if not isinstance(it, dict) or k not in it]
+            return not missing, f"missing={sorted(set(missing))}"
+        if kind == "count_equals":
+            data = _json(Path(str(chk["path"])))
+            return len(data) == int(chk["value"]), f"len={len(data)}"
+        if kind == "count_gt":
+            data = _json(Path(str(chk["path"])))
+            return len(data) > int(chk["value"]), f"len={len(data)}"
+        if kind == "key_equals":
+            data = _json(Path(str(chk["path"])))
+            got = data.get(chk["key"]) if isinstance(data, dict) else None
+            return str(got) == str(chk["value"]), f"got={got!r}"
+        if kind == "grep_present":
+            text = Path(str(chk["path"])).read_text(encoding="utf-8", errors="replace")
+            return bool(re.search(str(chk["pattern"]), text, re.M)), str(chk["pattern"])
+        if kind == "grep_absent":
+            text = Path(str(chk["path"])).read_text(encoding="utf-8", errors="replace")
+            return not re.search(str(chk["pattern"]), text, re.M), str(chk["pattern"])
+        if kind == "stdout_matches":
+            return bool(re.search(str(chk["pattern"]), stdout, re.M)), str(chk["pattern"])
+        if kind == "symbol_exists":
+            text = Path(str(chk["path"])).read_text(encoding="utf-8", errors="replace")
+            pat = r"(?:def|class|func|function|const|let|var|type|interface)\s+" + re.escape(str(chk["name"])) + r"\b"
+            return bool(re.search(pat, text)), str(chk["name"])
+        if kind == "no_files_changed":
+            extra = [str(x) for x in (chk.get("except") or [])]
+            changed = [p for p, v in ctx["after"].items() if ctx["before"].get(p) != v]
+            bad = [p for p in changed if not any(fnmatch.fnmatch(p, e) for e in extra)]
+            return not bad, f"changed={bad[:5]}"
+        if kind == "command_ok":
+            proc = subprocess.run(
+                str(chk["cmd"]), shell=True, cwd=str(root),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=int(chk.get("timeout", 120)),
+            )
+            tail = (proc.stdout or "").strip().splitlines()[-1:] or [""]
+            return proc.returncode == 0, f"rc={proc.returncode} {tail[0][:120]}"
+        return False, f"unknown check {kind!r}"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def prose_rows(s: dict) -> list[dict]:
+    rows = []
+    for i, c in enumerate(s.get("acceptance_criteria") or [], 1):
+        rows.append({"id": f"AC-{i:03d}", "check": "prose", "machine": "UNVERIFIED",
+                     "claimed": None, "detail": str(c)[:90]})
+    return rows
+
+
+def verify(s: dict, sid: str, env: dict | None, stdout: str, root: Path,
+           before, after) -> tuple[str, list[dict], str]:
+    checks = s.get("acceptance") or []
+    prose = s.get("acceptance_criteria") or []
+
+    # No machine checks: run the slice, report its prose criteria as unverified.
+    if not checks:
+        if not prose:
+            return "schema", [], "contract has no acceptance criteria"
+        rows = prose_rows(s)
+        viol = scope_violations(s, before, after, root)
+        if viol:
+            rows.append({"id": "SCOPE", "check": "writes_allowlist", "machine": "FAIL",
+                         "claimed": None, "detail": f"outside writes[]: {viol[:5]}"})
+            return "failed", rows, f"wrote outside writes[]: {viol[:3]}"
+        return "ran", rows, f"{len(prose)} prose criteria, unverified"
+
+    if env is None:
+        return "schema", [], "no slice_result object in output"
+    if str(env.get("slice_id", "")) != sid:
+        return "schema", [], f"envelope names {env.get('slice_id')!r}, expected {sid!r}"
+    if str(env.get("status", "")).upper() not in ("DONE", "BLOCKED", "FAILED"):
+        return "schema", [], f"bad status {env.get('status')!r}"
+    claims = {}
+    for a in env.get("acceptance") or []:
+        if isinstance(a, dict) and a.get("id"):
+            claims[str(a["id"])] = str(a.get("result", "")).upper()
+
+    rows, failed, mismatched = [], 0, 0
+    ctx = {"root": root, "stdout": stdout, "before": before, "after": after}
+    for chk in checks:
+        ok, detail = run_check(chk, ctx)
+        cid = str(chk.get("id", "?"))
+        claimed = claims.get(cid)
+        row = {"id": cid, "check": chk.get("check"), "machine": "PASS" if ok else "FAIL",
+               "claimed": claimed, "detail": detail}
+        if not ok:
+            failed += 1
+        if claimed and claimed != row["machine"]:
+            mismatched += 1
+            row["mismatch"] = True
+        rows.append(row)
+
+    viol = scope_violations(s, before, after, root)
+    if viol:
+        rows.append({"id": "SCOPE", "check": "writes_allowlist", "machine": "FAIL",
+                     "claimed": None, "detail": f"outside writes[]: {viol[:5]}"})
+        return "failed", rows, f"wrote outside writes[]: {viol[:3]}"
+
+    if mismatched:
+        return "mismatch", rows, f"{mismatched} claim(s) disagree with the machine"
+    if failed:
+        return "failed", rows, f"{failed} check(s) failed"
+    return "verified", rows, "all checks passed"
+
+
+# --------------------------------------------------------------------- state
+
+@dataclass
+class SliceState:
+    sid: str
+    h: str = ""
+    status: str = "pending"
+    reason: str = ""
+    model: str = ""
+    duration: int = 0
+    attempts: int = 0
+    finished: str = ""
+
+
+@dataclass
+class RunState:
+    source: str = ""
+    file_hash: str = ""
+    tool: str = ""
+    model: str = ""
+    created: str = ""
+    updated: str = ""
+    slices: dict = field(default_factory=dict)
+
+
+def state_path(source: Path, tool: str) -> Path:
+    key = sha16(f"{source.resolve()}|{tool}")
+    return STATE_ROOT / f"{key}.json"
+
+
+def load_state(path: Path) -> RunState | None:
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    st = RunState(**{k: v for k, v in raw.items() if k in RunState.__dataclass_fields__})
+    st.slices = {k: SliceState(**v) for k, v in (raw.get("slices") or {}).items()}
+    return st
+
+
+def save_state(st: RunState, path: Path) -> None:
+    st.updated = now()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(asdict(st), indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ----------------------------------------------------------------------- cli
+
+def status_table(st: RunState | None) -> str:
+    if st is None:
+        return "no state for this plan and tool"
+    out = [f"{'slice':28s} {'status':12s} reason"]
+    for sid, e in st.slices.items():
+        out.append(f"{sid:28s} {STATUS_LABEL.get(e.status, e.status):12s} {e.reason[:60]}")
+    return "\n".join(out)
+
+
+def default_entry(tool: str) -> tuple[str, str, str | None]:
+    if tool == "droid":
+        return f"* {DEFAULT_LABEL}", DROID_DEFAULT_ID, "hetzner"
+    return f"* {DEFAULT_LABEL}", DEFAULT_MODEL, DEFAULT_PROVIDERS.get(tool)
+
+
+def factory_models():
+    out = []
+    if not SETTINGS_PATH.exists():
+        return out
+    try:
+        data = json.loads(SETTINGS_PATH.read_text())
+        for m in data.get("customModels", []):
+            disp = m.get("displayName") or m.get("model") or "model"
+            prov = None
+            if " \u2014 " in disp:
+                prov = disp.rsplit(" \u2014 ", 1)[1].strip()
+            elif m.get("baseUrl"):
+                host = str(m["baseUrl"]).split("//")[-1].split("/")[0]
+                prov = host or None
+            else:
+                prov = m.get("provider")
+            out.append((disp, m.get("id") or m.get("model"), prov))
+    except Exception:
+        pass
+    return out
+
+
+def kimchi_models():
+    out = []
+    try:
+        p = subprocess.run(["kimchi", "--list-models"], capture_output=True, text=True, timeout=25)
+        for line in p.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] != "provider" and not parts[0].startswith("-"):
+                out.append((f"{parts[0]} / {parts[1]}", parts[1], parts[0]))
+    except Exception:
+        pass
+    if not out and KIMCHI_MODELS.exists():
+        try:
+            data = json.loads(KIMCHI_MODELS.read_text())
+            for pname, prov in (data.get("providers") or {}).items():
+                for m in prov.get("models", []):
+                    mid = m.get("id")
+                    if mid:
+                        out.append((f"{pname} / {mid}", mid, pname))
+        except Exception:
+            pass
+    return out
+
+
+def yaml_models(path: Path):
+    out = []
+    if not path.exists() or yaml is None:
+        return out
+    try:
+        data = yaml.safe_load(path.read_text()) or {}
+        for pname, prov in (data.get("providers") or {}).items():
+            if not isinstance(prov, dict):
+                continue
+            models = prov.get("models")
+            if isinstance(models, dict):
+                for mid in models:
+                    out.append((f"{pname} / {mid}", str(mid), pname))
+            elif isinstance(models, list):
+                for mid in models:
+                    if isinstance(mid, str):
+                        out.append((f"{pname} / {mid}", mid, pname))
+            scalar = prov.get("model")
+            if isinstance(scalar, str) and scalar:
+                out.append((f"{pname} / {scalar}", scalar, pname))
+    except Exception:
+        pass
+    return out
+
+
+def goose_custom():
+    out = []
+    folder = Path.home() / ".config" / "goose" / "custom_providers"
+    if not folder.exists():
+        return out
+    for path in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            continue
+        pname = data.get("name") or path.stem
+        for m in data.get("models") or []:
+            mid = m.get("name") if isinstance(m, dict) else str(m)
+            if mid:
+                out.append((f"{pname} / {mid}", str(mid), pname))
+    return out
+
+
+def claude_models():
+    # claude CLI built-in models; aliases like "claude-sonnet-4" resolve to latest
+    return [
+        ("Anthropic Claude Opus 4",              "claude-opus-4-0",       "anthropic"),
+        ("Anthropic Claude Sonnet 4",            "claude-sonnet-4-20250514", "anthropic"),
+        ("Anthropic Claude Sonnet 4.5",          "claude-sonnet-4-5",   "anthropic"),
+        ("Anthropic Claude Haiku 3.5",           "claude-haiku-3-5",    "anthropic"),
+    ]
+
+def discover_models(tool: str):
+    if tool == "droid":
+        found = factory_models()
+    elif tool == "kimchi":
+        found = kimchi_models()
+    elif tool == "hermes":
+        found = yaml_models(HERMES_CONFIG)
+    elif tool == "goose":
+        found = yaml_models(GOOSE_CONFIG) + goose_custom()
+    elif tool == "claude":
+        found = claude_models()
+    else:
+        found = []
+    first = default_entry(tool)
+    out, seen = [first], {(first[1], first[2])}
+    for e in found:
+        if (e[1], e[2]) in seen:
+            continue
+        seen.add((e[1], e[2]))
+        out.append(e)
+    return out
+
+
+def infer_provider(tool: str, model: str):
+    if model in (DEFAULT_MODEL, DROID_DEFAULT_ID):
+        return DEFAULT_PROVIDERS.get(tool)
+    for _, mid, prov in discover_models(tool):
+        if mid == model:
+            return prov
+    return None
+
+
+MODELS_CONFIG = Path.home() / ".slice-eater" / "models.json"
+MODELS_CONFIG_DEFAULT = {
+    "_help": "exclude: substrings matched against provider, model id and label. "
+             "providers_exclude: exact provider names. Press e in the model picker to edit this file.",
+    "exclude": [],
+    "providers_exclude": [],
+}
+
+
+def ensure_models_config() -> None:
+    if MODELS_CONFIG.exists():
+        return
+    MODELS_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    MODELS_CONFIG.write_text(json.dumps(MODELS_CONFIG_DEFAULT, indent=2) + "\n", encoding="utf-8")
+
+
+def models_config() -> dict:
+    try:
+        return json.loads(MODELS_CONFIG.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def visible_models(tool: str):
+    cfg = models_config()
+    drop = [str(x).lower() for x in cfg.get("exclude") or []]
+    drop_prov = {str(x).lower() for x in cfg.get("providers_exclude") or []}
+    out = []
+    for label, mid, prov in discover_models(tool):
+        blob = f"{label} {mid} {prov}".lower()
+        if (prov or "").lower() in drop_prov:
+            continue
+        if any(x and x in blob for x in drop):
+            continue
+        out.append((label, mid, prov))
+    return out
+
+
+def _rows(entries, query: str):
+    q = query.lower()
+    groups = {}
+    for label, mid, prov in entries:
+        blob = f"{prov} {mid} {label}".lower()
+        if q and q not in blob:
+            continue
+        groups.setdefault(prov or "-", []).append((label, mid, prov))
+    items = []
+    for prov in sorted(groups, key=lambda p: (p == "-", p.lower())):
+        items.append(("h", prov))
+        for e in groups[prov]:
+            items.append(("e", e))
+    return items
+
+
+def _step(items, i: int, d: int) -> int:
+    j = i + d
+    while 0 <= j < len(items) and items[j][0] == "h":
+        j += d
+    return j if 0 <= j < len(items) else i
+
+
+def pick_model_curses(tool: str, entries, last_model):
+    def run(scr):
+        nonlocal entries
+        try:
+            curses.curs_set(0)
+        except Exception:
+            pass
+        scr.keypad(True)
+        query = ""
+        items = _rows(entries, query)
+        sel = next((i for i, x in enumerate(items) if x[0] == "e" and x[1][1] == last_model),
+                   next((i for i, x in enumerate(items) if x[0] == "e"), 0))
+        off = 0
+
+        while True:
+            h, w = scr.getmaxyx()
+            if h < 8 or w < 30:
+                return None
+            body = h - 3
+            if sel >= len(items):
+                sel = max(0, len(items) - 1)
+            if sel < off:
+                off = sel
+            if sel >= off + body:
+                off = sel - body + 1
+            off = max(0, min(off, max(0, len(items) - body)))
+
+            scr.erase()
+            scr.addnstr(0, 0, f" model  {tool}   {len([x for x in items if x[0]=='e'])} shown", w - 1, curses.A_BOLD)
+            scr.addnstr(1, 0, f" filter: {query}"[:w - 1], w - 1)
+            for n, idx in enumerate(range(off, min(len(items), off + body))):
+                kind, val = items[idx]
+                y = n + 2
+                if kind == "h":
+                    scr.addnstr(y, 1, val[:w - 2], w - 2, curses.A_DIM)
+                else:
+                    mark = ">" if idx == sel else " "
+                    suffix = "  (last)" if last_model and val[1] == last_model else ""
+                    attr = curses.A_REVERSE if idx == sel else curses.A_NORMAL
+                    scr.addnstr(y, 0, f"{mark} {val[0]}{suffix}"[:w - 1], w - 1, attr)
+            scr.addnstr(h - 1, 0,
+                        " up/down  PgUp/PgDn  type=filter  Tab=provider  e=edit list  Enter  Esc"
+                        [:w - 1], w - 1, curses.A_DIM)
+            scr.refresh()
+
+            ch = scr.getch()
+            if ch in (27, ord("q")):
+                return None
+            if ch in (10, 13, curses.KEY_ENTER):
+                if items and items[sel][0] == "e":
+                    _, (_, mid, prov) = items[sel]
+                    return mid, prov
+                continue
+            if ch in (curses.KEY_UP, ord("k")):
+                sel = _step(items, sel, -1)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                sel = _step(items, sel, 1)
+            elif ch == curses.KEY_PPAGE:
+                for _ in range(body - 1):
+                    sel = _step(items, sel, -1)
+            elif ch == curses.KEY_NPAGE:
+                for _ in range(body - 1):
+                    sel = _step(items, sel, 1)
+            elif ch == curses.KEY_HOME:
+                sel = next((i for i, x in enumerate(items) if x[0] == "e"), 0)
+            elif ch == curses.KEY_END:
+                sel = next((i for i in range(len(items) - 1, -1, -1) if items[i][0] == "e"), 0)
+            elif ch in (9,):
+                provs = sorted({e[2] or "-" for e in entries})
+                query = provs[(provs.index(query) + 1) % len(provs)] if query in provs else (provs[0] if provs else "")
+                items = _rows(entries, query)
+                sel = next((i for i, x in enumerate(items) if x[0] == "e"), 0)
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                query = query[:-1]
+                items = _rows(entries, query)
+                sel = next((i for i, x in enumerate(items) if x[0] == "e"), 0)
+            elif ch == ord("e"):
+                edit_models_config(scr)
+                entries = visible_models(tool)
+                items = _rows(entries, query)
+                sel = next((i for i, x in enumerate(items) if x[0] == "e"), 0)
+            elif 32 <= ch < 127:
+                query += chr(ch)
+                items = _rows(entries, query)
+                sel = next((i for i, x in enumerate(items) if x[0] == "e"), 0)
+
+    return curses.wrapper(run)
+
+
+def edit_models_config(scr=None) -> None:
+    ensure_models_config()
+    editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "nano"
+    if scr is not None:
+        curses.def_prog_mode()
+        curses.endwin()
+    try:
+        subprocess.call([editor, str(MODELS_CONFIG)])
+    finally:
+        if scr is not None:
+            curses.reset_prog_mode()
+            scr.refresh()
+
+
+def pick_model_text(tool: str, entries, last_model):
+    if not entries:
+        print(" no models available; edit ~/.slice-eater/models.json")
+        return None
+    label, mid, prov = entries[0]
+    print(f" model    {label}")
+    print(f"          {mid}")
+    print(f"          {len(entries) - 1} more")
+    raw = input(" filter or id [Enter = first]: ").strip()
+    if not raw:
+        return mid, prov
+    hits = [e for e in entries if raw.lower() in (e[0] + " " + str(e[1]) + " " + str(e[2])).lower()]
+    if not hits:
+        return raw, infer_provider(tool, raw)
+    if len(hits) == 1:
+        return hits[0][1], hits[0][2]
+    for n, (label, mid, prov) in enumerate(hits[:15], 1):
+        print(f"   {n}. {label}")
+    pick = input(" > ").strip()
+    if pick.isdigit() and 1 <= int(pick) <= min(15, len(hits)):
+        return hits[int(pick) - 1][1], hits[int(pick) - 1][2]
+    return (pick, infer_provider(tool, pick)) if pick else None
+
+
+def pick_model(tool: str):
+    ensure_models_config()
+    entries = visible_models(tool)
+    last = (load_last().get("last_models") or {}).get(tool, {}).get("model")
+    if sys.stdin.isatty():
+        try:
+            return pick_model_curses(tool, entries, last)
+        except Exception:
+            pass
+    return pick_model_text(tool, entries, last)
+
+
+LAST_PATH = Path.home() / ".slice-eater" / "last.json"
+
+
+def load_last() -> dict:
+    try:
+        return json.loads(LAST_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_last(**kw) -> None:
+    data = load_last()
+    tool = kw.pop("tool", None)
+    if tool and kw.get("model"):
+        data.setdefault("last_models", {})[tool] = {
+            "model": kw["model"], "provider": kw.get("provider")}
+    data.update({k: v for k, v in kw.items() if v})
+    LAST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LAST_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def pick_plan() -> Path | None:
+    last = load_last().get("plan")
+    if last and Path(last).exists():
+        print(f" plan     {last}")
+        raw = input(" [Enter] use last   or type a path > ").strip()
+        if not raw:
+            return Path(last)
+    else:
+        raw = input(" plan path > ").strip()
+    raw = raw.strip().strip("'\"")
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+def pick_agent() -> str | None:
+    names = list(TOOLS)
+    print(" agent:")
+    for n, name in enumerate(names, 1):
+        print(f"   {n}. {name}")
+    raw = input(" > ").strip()
+    if raw.isdigit() and 1 <= int(raw) <= len(names):
+        return names[int(raw) - 1]
+    return raw if raw in TOOLS else None
+
+
+def write_summary(session: Path, st: RunState) -> None:
+    lines = ["# slice run", "", f"source: {st.source}", f"tool: {st.tool}",
+             f"model: {st.model}", "", "| slice | status | reason |", "|---|---|---|"]
+    for sid, e in st.slices.items():
+        lines.append(f"| {sid} | {STATUS_LABEL.get(e.status, e.status)} | {e.reason[:90]} |")
+    (session / "00-SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser("slice-eater")
+    ap.add_argument("plan", nargs="?", help="slice plan")
+    ap.add_argument("agent_pos", nargs="?", help="coder app")
+    ap.add_argument("-s", "--slice", help="path to slice plan")
+    ap.add_argument("-a", "--agent", choices=list(TOOLS.keys()))
+    ap.add_argument("--model")
+    ap.add_argument("--provider")
+    ap.add_argument("--cwd", help="workdir (default: plan's directory)")
+    ap.add_argument("-y", "--yes", action="store_true")
+    ap.add_argument("-n", "--dry-run", action="store_true")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--only", help="run one slice id")
+    ap.add_argument("--from", dest="from_index", type=int)
+    ap.add_argument("--keep-going", action="store_true")
+    ap.add_argument("--fresh", action="store_true")
+    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    ap.add_argument("--inactive", type=int, default=DEFAULT_INACTIVE)
+    ap.add_argument("--kimchi-mode", default="yolo")
+    ap.add_argument("--no-stream", action="store_true")
+    ap.add_argument("--version", action="version", version=f"slice-eater {VERSION}")
+    args = ap.parse_args(argv)
+
+    source_arg = args.slice or args.plan
+    if not source_arg:
+        if not sys.stdin.isatty():
+            ap.error("no plan given")
+        source_arg = pick_plan()
+        if not source_arg:
+            return 0
+    source = Path(source_arg).expanduser().resolve()
+    if not source.exists():
+        print(f"not found: {source}")
+        return 1
+
+    slices = load_slices(source)
+    if not slices:
+        print("no slices in plan")
+        return 1
+
+    tool = args.agent or args.agent_pos
+    if not tool:
+        if not sys.stdin.isatty():
+            ap.error("no agent given")
+        tool = pick_agent()
+        if not tool:
+            print(" no agent selected")
+            return 0
+    if tool not in TOOLS:
+        print(f" unknown agent: {tool}  (choose: {', '.join(TOOLS)})")
+        return 1
+    model, provider = args.model, args.provider
+    if not model:
+        if sys.stdin.isatty() and not args.yes:
+            picked = pick_model(tool)
+            if picked is None:
+                return 0
+            model, provider = picked
+        else:
+            _, model, provider = default_entry(tool)
+    if not provider:
+        provider = infer_provider(tool, model)
+    save_last(plan=str(source), tool=tool, model=model, provider=provider)
+    banner = Banner()
+    banner.start()
+    atexit.register(banner.stop)
+    root = Path(args.cwd).expanduser().resolve() if args.cwd else source.parent
+    spath = state_path(source, tool)
+
+    if args.status:
+        print(status_table(load_state(spath)))
+        return 0
+
+    st = load_state(spath)
+    if args.fresh or st is None or st.file_hash != file_hash(source):
+        st = RunState(source=str(source), file_hash=file_hash(source), tool=tool,
+                      model=model, created=now(), updated=now())
+    unverified = 0
+    st.model = model
+    done = sum(1 for e in st.slices.values() if e.status == "verified")
+    if done and sys.stdin.isatty() and not args.fresh and not args.dry_run:
+        print(f" resume   {done} verified, {len(slices) - done} to run")
+        if input(" [Enter] continue   [r] redo all > ").strip().lower() == "r":
+            st = RunState(source=str(source), file_hash=file_hash(source), tool=tool,
+                          model=model, created=now(), updated=now())
+    save_state(st, spath)
+
+    todo = []
+    for i, s in enumerate(slices, 1):
+        sid = sid_of(s, i)
+        h = sha16(json.dumps(s, sort_keys=True, default=str))
+        e = st.slices.get(sid) or SliceState(sid=sid)
+        if e.h and e.h != h:
+            e.status, e.reason = "pending", "slice changed"
+        e.h = h
+        st.slices[sid] = e
+        if args.only and sid != args.only:
+            continue
+        if args.from_index and i < args.from_index:
+            continue
+        if e.status == "verified" and not args.fresh:
+            continue
+        todo.append((i, s, sid, e))
+
+    save_state(st, spath)
+    print(f"slice-eater {VERSION}")
+    print(f" plan    {source}")
+    print(f" agent   {tool}  model {model}  provider {provider or '-'}")
+    print(f" workdir {root}")
+    print(f" slices  {len(slices)} total, {len(todo)} to run")
+    if args.dry_run:
+        for i, s, sid, e in todo:
+            print(f"   {i:02d} {sid:28s} {s.get('objective','')[:70]}")
+        return 0
+    if not todo:
+        print(" nothing to run")
+        return 0
+    if not args.yes:
+        if input(" run? [Y/n] ").strip().lower() == "n":
+            return 0
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    session = RUN_ROOT / f"{tool}_{stamp}"
+    session.mkdir(parents=True, exist_ok=True)
+    print(f" session {session}\n")
+
+    failures = 0
+    for i, s, sid, e in todo:
+        prompt = prompt_for(s)
+        raw = session / f"{i:02d}-{sid}.log"
+        e.attempts += 1
+        e.status = "pending"
+        save_state(st, spath)
+
+        before = snapshot(root)
+        t0 = time.monotonic()
+        print(f"--- {i:02d}/{len(slices)} {sid} ---")
+        code, lines, err = run_slice(
+            tool, prompt, root, model, provider, raw,
+            args.timeout, args.inactive, args.kimchi_mode,
+            stream=not args.no_stream,
+        )
+        after = snapshot(root)
+        duration = int(time.monotonic() - t0)
+        text = plain_text(lines)
+
+        envelope = extract_envelope(text)
+        infra = code != 0 and envelope is None and any(m in text for m in INFRA_MARKERS)
+        if infra:
+            status, reason, rows = "infra", "provider infrastructure failure", []
+        elif code == 125:
+            status, reason, rows = "stalled", err, []
+        elif code != 0 and envelope is None:
+            status, reason, rows = "failed", err or f"exit {code}", []
+        else:
+            status, rows, reason = verify(s, sid, envelope, text, root, before, after)
+
+        e.status = status
+        e.reason = reason
+        e.model = model
+        e.duration = duration
+        e.finished = now()
+        save_state(st, spath)
+
+        (session / f"{i:02d}-{sid}.result.json").write_text(
+            json.dumps(envelope if envelope is not None
+                       else {"slice_result": None, "reason": reason},
+                       indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (session / f"{i:02d}-{sid}.report.json").write_text(
+            json.dumps({"slice": sid, "status": status, "reason": reason,
+                        "exit": code, "duration_s": duration, "checks": rows},
+                       indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        write_summary(session, st)
+
+        print(f"  {STATUS_LABEL.get(status, status)}  {reason}")
+        for r in rows:
+            mark = r["machine"]
+            flag = " !" if r.get("mismatch") else ""
+            print(f"    {r['id']:8s} {r['check']:18s} {mark}{flag}  {r['detail'][:70]}")
+        print()
+
+        if status == "ran":
+            unverified += 1
+        if status in ("failed", "mismatch", "schema", "stalled", "infra"):
+            failures += 1
+            if status == "infra" and not args.keep_going:
+                print(" provider failing, halting. state kept.")
+                return 2
+            if not args.keep_going and status in ("schema", "mismatch"):
+                print(" halting. re-run the same command to resume.")
+                return 1
+
+    print(f" done. {len(todo) - failures - unverified} verified, "
+          f"{unverified} ran unverified, {failures} failed.")
+    print(f" session {session}")
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
