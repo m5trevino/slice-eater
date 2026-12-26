@@ -469,7 +469,7 @@ def _message_text(obj) -> str:
 
 _PRINTED = {"text": ""}
 _DATA_MARKERS = ("system-reminder", "Original URL:", "USER:", "ASSISTANT:",
-                 "```json", "</", "<")
+                 "```json", "</", "&lt;")
 
 
 def _is_data(txt: str) -> bool:
